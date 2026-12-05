@@ -12,7 +12,9 @@ type statusResponse struct {
 	Online      bool            `json:"online"`
 	Waking      bool            `json:"waking"`
 	LastWake    *time.Time      `json:"last_wake,omitempty"`
+	AwakeSince  *time.Time      `json:"awake_since,omitempty"`
 	Target      string          `json:"target"`
+	V1Target    string          `json:"v1_target,omitempty"`
 	MAC         string          `json:"mac"`
 	Models      json.RawMessage `json:"models,omitempty"`
 	LoadedCount int             `json:"loaded_models"`
@@ -20,7 +22,7 @@ type statusResponse struct {
 
 func (w *Waker) handleStatus(rw http.ResponseWriter, r *http.Request) {
 	online := w.Online()
-	waking, lastWake := w.Status()
+	waking, lastWake, awakeSince := w.Status()
 
 	resp := statusResponse{
 		Online: online,
@@ -28,8 +30,14 @@ func (w *Waker) handleStatus(rw http.ResponseWriter, r *http.Request) {
 		Target: w.cfg.TargetAddr(),
 		MAC:    w.cfg.MAC.String(),
 	}
+	if w.cfg.V1Split() {
+		resp.V1Target = w.cfg.V1Addr()
+	}
 	if !lastWake.IsZero() {
 		resp.LastWake = &lastWake
+	}
+	if online && !awakeSince.IsZero() {
+		resp.AwakeSince = &awakeSince
 	}
 
 	if online {
@@ -118,6 +126,7 @@ const adminIndex = `<!doctype html>
     <div class="row"><span>Workstation</span><strong id="state">...</strong></div>
     <div class="row"><span>Ziel</span><strong id="target">...</strong></div>
     <div class="row"><span>Geladene Modelle</span><strong id="models">...</strong></div>
+    <div class="row"><span>Wach seit</span><strong id="awake">...</strong></div>
     <div class="row"><span>Zuletzt geweckt</span><strong id="last">...</strong></div>
   </div>
   <div class="card"><button id="wake">Aufwecken</button></div>
@@ -128,6 +137,23 @@ const adminIndex = `<!doctype html>
   var wakeBtn = document.getElementById("wake");
   function log(msg) { logEl.textContent = new Date().toLocaleTimeString() + "  " + msg; }
 
+  function formatAwake(iso) {
+    var d = new Date(iso);
+    var ms = Date.now() - d.getTime();
+    if (ms < 0) ms = 0;
+    var secs = Math.floor(ms / 1000);
+    var m = Math.floor(secs / 60);
+    var h = Math.floor(m / 60);
+    var days = Math.floor(h / 24);
+    var dur = "";
+    if (days > 0) dur = days + "d " + (h % 24) + "h";
+    else if (h > 0) dur = h + "h " + (m % 60) + "m";
+    else if (m > 0) dur = m + "m";
+    else dur = secs + "s";
+    var timeStr = days > 0 ? d.toLocaleString() : d.toLocaleTimeString();
+    return dur + " (seit " + timeStr + ")";
+  }
+
   function refresh() {
     fetch("status", { headers: { "Accept": "application/json" } })
       .then(function (r) { return r.json(); })
@@ -137,6 +163,7 @@ const adminIndex = `<!doctype html>
         document.getElementById("state").innerHTML = '<span class="dot ' + cls + '"></span>' + txt;
         document.getElementById("target").textContent = s.target;
         document.getElementById("models").textContent = s.online ? String(s.loaded_models) : "-";
+        document.getElementById("awake").textContent = (s.online && s.awake_since) ? formatAwake(s.awake_since) : "-";
         document.getElementById("last").textContent = s.last_wake ? new Date(s.last_wake).toLocaleString() : "-";
         wakeBtn.disabled = s.online || s.waking;
       })

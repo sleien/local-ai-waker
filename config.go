@@ -15,7 +15,12 @@ type Config struct {
 	AdminListen string // internal listener: status and wake button
 
 	TargetHost string // workstation address
-	TargetPort int    // Ollama port on the workstation
+	TargetPort int    // Ollama port on the workstation, also the online probe
+
+	// Optional second upstream on the same workstation for /v1/* (LiteLLM).
+	// 0 keeps /v1 on Ollama, exactly like before.
+	V1TargetPort  int
+	V1UpstreamKey string // bearer key the /v1 upstream expects, injected on forward
 
 	MAC        net.HardwareAddr
 	WOLTargets []string // pre-built "host:port" list for the magic packets
@@ -29,8 +34,8 @@ type Config struct {
 	CatalogFile    string
 	CatalogRefresh time.Duration // how often to re-read the model list while online
 
-	APIKey     string // bearer token for the proxy
-	AdminToken string // optional token for the admin listener
+	APIKeys    []string // bearer tokens for the proxy
+	AdminToken string   // optional token for the admin listener
 }
 
 func loadConfig() (Config, error) {
@@ -40,8 +45,13 @@ func loadConfig() (Config, error) {
 		TargetHost:  env("WAKER_TARGET_HOST", ""),
 		CatalogFile: env("WAKER_CATALOG_FILE", "/data/catalog.json"),
 		WOLRelay:    env("WAKER_WOL_RELAY", ""),
-		APIKey:      env("WAKER_API_KEY", ""),
+		APIKeys:     splitList(env("WAKER_API_KEY", "")),
 		AdminToken:  env("WAKER_ADMIN_TOKEN", ""),
+
+		V1UpstreamKey: env("WAKER_V1_UPSTREAM_KEY", ""),
+	}
+	if len(c.APIKeys) == 0 {
+		c.APIKeys = splitList(env("WAKER_API_KEYS", ""))
 	}
 
 	if c.TargetHost == "" {
@@ -51,6 +61,16 @@ func loadConfig() (Config, error) {
 	var err error
 	if c.TargetPort, err = envInt("WAKER_TARGET_PORT", 11434); err != nil {
 		return c, err
+	}
+	if c.V1TargetPort, err = envInt("WAKER_V1_TARGET_PORT", 0); err != nil {
+		return c, err
+	}
+	if c.V1TargetPort < 0 || c.V1TargetPort > 65535 {
+		return c, fmt.Errorf("WAKER_V1_TARGET_PORT: %d out of range", c.V1TargetPort)
+	}
+	if c.V1UpstreamKey != "" && c.V1TargetPort == 0 {
+		// The key belongs to LiteLLM; sending it to Ollama would leak it into its logs.
+		return c, fmt.Errorf("WAKER_V1_UPSTREAM_KEY needs WAKER_V1_TARGET_PORT")
 	}
 	if c.MAC, err = net.ParseMAC(env("WAKER_MAC", "")); err != nil {
 		return c, fmt.Errorf("WAKER_MAC: %w", err)
@@ -88,6 +108,32 @@ func loadConfig() (Config, error) {
 
 func (c Config) TargetAddr() string {
 	return net.JoinHostPort(c.TargetHost, strconv.Itoa(c.TargetPort))
+}
+
+// V1Split reports whether /v1/* goes to its own upstream (LiteLLM).
+func (c Config) V1Split() bool {
+	return c.V1TargetPort > 0
+}
+
+// V1Addr is the upstream for /v1/*: LiteLLM when configured, else Ollama.
+func (c Config) V1Addr() string {
+	if !c.V1Split() {
+		return c.TargetAddr()
+	}
+	return net.JoinHostPort(c.TargetHost, strconv.Itoa(c.V1TargetPort))
+}
+
+// isV1Path matches the OpenAI-style routes that move to LiteLLM.
+func isV1Path(path string) bool {
+	return path == "/v1" || strings.HasPrefix(path, "/v1/")
+}
+
+// UpstreamAddr picks the workstation port a request path is forwarded to.
+func (c Config) UpstreamAddr(path string) string {
+	if c.V1Split() && isV1Path(path) {
+		return c.V1Addr()
+	}
+	return c.TargetAddr()
 }
 
 func env(key, def string) string {

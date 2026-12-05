@@ -171,8 +171,9 @@ func (w *Waker) serveDiscovery(rw http.ResponseWriter, r *http.Request) bool {
 		}
 		if !found {
 			// Same wording and type as Ollama, so clients see no difference.
+			// LiteLLM uses its model_name as is, without the :latest tag.
 			name := id
-			if !strings.Contains(name, ":") {
+			if !w.cfg.V1Split() && !strings.Contains(name, ":") {
 				name += ":latest"
 			}
 			writeAPIError(rw, r, http.StatusNotFound, "model '"+name+"' not found", "not_found_error", "")
@@ -236,19 +237,27 @@ func (w *Waker) captureDiscovery(resp *http.Response) error {
 func (w *Waker) refreshCatalog(ctx context.Context) {
 	client := &http.Client{Timeout: 10 * time.Second}
 	for _, path := range catalogPaths {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+w.cfg.TargetAddr()+path, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+w.cfg.UpstreamAddr(path)+path, nil)
 		if err != nil {
 			return
+		}
+		if w.cfg.V1Split() && isV1Path(path) && w.cfg.V1UpstreamKey != "" {
+			req.Header.Set("Authorization", "Bearer "+w.cfg.V1UpstreamKey)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
 			log.Printf("catalog: refresh %s: %v", path, err)
-			return
+			if w.cfg.UpstreamAddr(path) != w.cfg.TargetAddr() {
+				continue // LiteLLM restarting must not keep the Ollama paths stale
+			}
+			return // Ollama gone means the machine is gone, the rest would only time out
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogBody))
 		_ = resp.Body.Close()
 		if err == nil && resp.StatusCode == http.StatusOK {
 			w.catalog.Put(path, body, resp.Header.Get("Content-Type"))
+		} else if err == nil {
+			log.Printf("catalog: refresh %s: %s", path, resp.Status)
 		}
 	}
 }

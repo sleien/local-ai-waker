@@ -1,18 +1,22 @@
 # local-ai-waker
 
 Weckt die Workstation per Wake on LAN aus dem Standby, sobald eine AI-Anfrage
-kommt, und leitet sie an Ollama weiter. OpenAI-kompatibel, Streaming inklusive.
+kommt, und leitet sie an Ollama weiter, optional `/v1/*` an LiteLLM (Chat und
+Bilder). OpenAI-kompatibel, Streaming inklusive.
 
 ```
 Client ──► Traefik ──► ai-waker ──┬─ TCP-Probe :11434 ──────────────────► Workstation (Nobara, Ollama)
                                   ├─ Unix-Socket ─► wol-relay (Host-Netz) ─ Magic Packet (UDP 9/7)
                                   └─ Reverse Proxy (streaming)
+                                       ├─ /api/* ─► :11434 Ollama
+                                       └─ /v1/*  ─► :4000 LiteLLM (optional, sonst auch :11434)
 ```
 
 Schlafen legt sich die Workstation selbst. Der Idle-Watchdog aus dem
 Nobara-Setup ruft `systemctl suspend`, sobald Ollama kein Modell mehr geladen
-hat (5 Minuten nach der letzten Anfrage), niemand am Rechner aktiv ist und kein
-Programm den Schlaf blockiert. Der Waker weckt nur.
+hat (5 Minuten nach der letzten Anfrage), seit 5 Minuten kein Bild mehr
+angefragt wurde, ComfyUI nichts in der Warteschlange hat, niemand am Rechner
+aktiv ist und kein Programm den Schlaf blockiert. Der Waker weckt nur.
 
 ## Endpunkte
 
@@ -21,7 +25,7 @@ Zwei Listener im Container, keine veröffentlichten Ports. Von aussen geht alles
 
 | Port | Endpunkt | Erreichbar über | Auth |
 |---|---|---|---|
-| 8080 | `/v1/*`, `/api/*` | `https://ai.$DOMAIN` | `WAKER_API_KEY` |
+| 8080 | `/v1/*`, `/api/*` | `https://ai.$DOMAIN` | `WAKER_API_KEY` (mehrere Keys per Komma); `/v1` zu LiteLLM mit `WAKER_V1_UPSTREAM_KEY` |
 | 8080 | `/healthz` | intern | keine |
 | 8081 | `/` | `https://waker.$DOMAIN` | Authentik |
 | 8081 | `/status` | intern, `http://ai-waker:8081/status` | optional `WAKER_ADMIN_TOKEN` |
@@ -148,12 +152,60 @@ ab, er schweigt.
 **Fehler** kommen unter `/v1` im OpenAI-Format, unter `/api` im Ollama-Format,
 damit die Client-Bibliotheken typisierte Fehler werfen. Ein unbekanntes Modell
 sieht im Schlaf genauso aus wie bei laufender Workstation. Den API-Key entfernt
-der Waker vor dem Weiterleiten.
+der Waker vor dem Weiterleiten; mit LiteLLM setzt er stattdessen dessen Key ein,
+siehe unten.
 
 **Kontextlänge.** OpenAI-Clients können `num_ctx` nicht mitschicken, Ollama
 wählt die Länge dann selbst anhand des VRAM. Auf der Workstation fest setzen,
 etwa `OLLAMA_CONTEXT_LENGTH=32768`. Zu lange Prompts kürzt Ollama sonst ohne
 Fehlermeldung.
+
+## LiteLLM: Chat und Bilder unter `/v1`
+
+Läuft auf der Workstation zusätzlich ein LiteLLM-Proxy (Port 4000, Chat über
+Ollama, Bilder über ComfyUI), kann der Waker `/v1/*` dorthin schicken. `/api/*`
+bleibt bei Ollama. In `.env`:
+
+```
+WAKER_V1_TARGET_PORT=4000
+WAKER_V1_UPSTREAM_KEY=<LITELLM_MASTER_KEY aus /etc/litellm/litellm.env>
+```
+
+Danach `docker compose up -d`. Sind beide Variablen leer, verhält sich der
+Waker wie bisher und schickt auch `/v1` an Ollama. Ein Key ohne Port ist ein
+Konfigurationsfehler, der Container startet dann nicht: Sonst landete der
+LiteLLM-Key in den Logs von Ollama.
+
+- **Keys.** Clients schicken weiter `WAKER_API_KEY`. Der Waker prüft ihn,
+  entfernt `Authorization` und `X-Api-Key` und setzt für LiteLLM
+  `Authorization: Bearer <WAKER_V1_UPSTREAM_KEY>`. Den LiteLLM-Key bekommt kein
+  Client zu sehen, und mit ihm allein kommt man auch nicht am Waker vorbei.
+- **Bilder wecken.** `POST /v1/images/generations` und `/v1/images/edits`
+  wecken die Workstation wie eine Chat-Anfrage. Der erste Aufruf nach dem
+  Aufwachen lädt die Gewichte (rund 20 GB) und braucht entsprechend; der Proxy
+  wartet bis zu 15 Minuten auf die erste Antwortzeile.
+- **Modellliste.** `/v1/models` kommt dann von LiteLLM und enthält auch die
+  Bildmodelle (`z-image-turbo`, `qwen-image-edit`). Der Cache dafür funktioniert
+  wie gehabt, im Schlaf antwortet der Waker aus `/data/catalog.json`.
+  `/api/tags` und `/api/version` kommen weiter von Ollama.
+- **Online-Probe bleibt auf 11434.** Der Waker hält die Workstation für wach,
+  sobald Ollama antwortet, nicht LiteLLM. Ollama ist der Dienst, an dem beide
+  Wege hängen: `/api/*` direkt, die Chat-Modelle in LiteLLM auch. LiteLLM ist
+  nur ein Aufsatz. Ein abgestürztes oder neu startendes LiteLLM heisst nicht,
+  dass der Rechner schläft; mit der Probe auf 4000 würde der Waker dann Magic
+  Packets an einen wachen Rechner schicken und auch `/api/*` mit 503 ablehnen.
+  Weil Ollama auch ohne LiteLLM die Probe ist, bleiben `/status` und die
+  Homepage-Anzeige gleich. Nach einem Kaltstart öffnet
+  LiteLLM seinen Port aber später als Ollama. Deshalb wartet
+  eine `/v1`-Anfrage, die gerade geweckt hat, zusätzlich auf Port 4000, im
+  Rahmen von `WAKER_WAKE_TIMEOUT`. Läuft LiteLLM bei wacher Workstation nicht,
+  kommt sofort ein 502.
+- **Admin.** `/status` zeigt das zweite Ziel als `v1_target`.
+
+Auf der Workstation braucht LiteLLM `--host 0.0.0.0`, und Port 4000/tcp muss
+in der Firewall offen sein (Nobara öffnet 1025-65535 ohnehin). Die Dienste
+`litellm.service` und `comfy-image-api.service` sowie der Watchdog-Teil für
+Bilder kommen aus `linux_setup`, Modul `20-ollama`.
 
 ## Wichtige Details
 
@@ -204,6 +256,8 @@ du aktiv bist.
 |---|---|
 | Kein Aufwachen | `docker compose logs ai-waker wol-relay`: `ai-waker` fragt das Relay an, `wol-relay` meldet jedes gesendete Paket. Gegenprobe direkt auf dem Server mit `wakeonlan <mac>`. Weckt auch das nicht, liegt es an der Workstation: BIOS (ErP aus, WoL an) und WoL-Modus `magic`. |
 | Weckt, aber Timeout | Auf der Workstation prüfen, ob Ollama nach dem Resume läuft und auf `0.0.0.0` hört. |
+| `/v1` antwortet 401 von LiteLLM | `WAKER_V1_UPSTREAM_KEY` passt nicht zu `LITELLM_MASTER_KEY` in `/etc/litellm/litellm.env`. Kommt der 401 vom Waker selbst (`invalid_api_key`), ist der Client-Key falsch. |
+| `/v1` antwortet 502, `/api` geht | `systemctl status litellm` auf der Workstation; LiteLLM muss auf `0.0.0.0:4000` hören. |
 | Langsam nach dem Aufwachen | `ollama ps` zeigt CPU statt GPU: `journalctl -b -t ollama-idle` sagt, ob `nvidia_uvm` neu geladen wurde oder belegt war. |
 | Client sieht keine Modelle | `scripts/smoke-openai.sh` zeigt, ob `/models` live, aus dem Cache oder mit Fehler antwortet. |
 | PC wacht ohne Anfrage auf | WoL-Modus auf `magic` beschränken, siehe oben. |

@@ -44,8 +44,14 @@ func main() {
 	} else {
 		log.Printf("target %s, mac %s, wol targets %v", cfg.TargetAddr(), cfg.MAC, cfg.WOLTargets)
 	}
-	if cfg.APIKey == "" {
+	if len(cfg.APIKeys) == 0 {
 		log.Print("WARNING: WAKER_API_KEY is empty, the API accepts requests without authentication")
+	}
+	if cfg.V1Split() {
+		log.Printf("/v1/* goes to %s, /api/* to %s", cfg.V1Addr(), cfg.TargetAddr())
+		if cfg.V1UpstreamKey == "" {
+			log.Print("WARNING: WAKER_V1_UPSTREAM_KEY is empty, LiteLLM will reject /v1 requests if it has a master key")
+		}
 	}
 
 	// Proxy listener: OpenAI and Ollama API clients, reached through Traefik.

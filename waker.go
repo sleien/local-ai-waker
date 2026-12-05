@@ -18,11 +18,12 @@ type Waker struct {
 	cfg     Config
 	catalog *Catalog
 
-	mu       sync.Mutex
-	waking   bool
-	done     chan struct{}
-	wakeErr  error
-	lastWake time.Time
+	mu         sync.Mutex
+	waking     bool
+	done       chan struct{}
+	wakeErr    error
+	lastWake   time.Time
+	awakeSince time.Time
 }
 
 func newWaker(cfg Config, catalog *Catalog) *Waker {
@@ -30,20 +31,32 @@ func newWaker(cfg Config, catalog *Catalog) *Waker {
 }
 
 // Online reports whether the Ollama port on the workstation accepts connections.
+// It also tracks when the workstation was first observed awake.
 func (w *Waker) Online() bool {
 	conn, err := net.DialTimeout("tcp", w.cfg.TargetAddr(), w.cfg.ProbeTimeout)
-	if err != nil {
-		return false
+	online := err == nil
+	if online {
+		_ = conn.Close()
 	}
-	_ = conn.Close()
-	return true
-}
 
-// Status reports whether a wake attempt is running and when the last one started.
-func (w *Waker) Status() (waking bool, lastWake time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.waking, w.lastWake
+	if online {
+		if w.awakeSince.IsZero() {
+			w.awakeSince = time.Now()
+		}
+	} else {
+		w.awakeSince = time.Time{}
+	}
+	return online
+}
+
+// Status reports whether a wake attempt is running, when the last one started,
+// and when the workstation was first observed awake.
+func (w *Waker) Status() (waking bool, lastWake time.Time, awakeSince time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.waking, w.lastWake, w.awakeSince
 }
 
 // StartWake launches the wake loop unless one is already running. The returned
@@ -104,7 +117,7 @@ func (w *Waker) wakeLoop() {
 		}
 		if w.Online() {
 			log.Printf("wake: workstation up after %s", time.Since(started).Round(time.Second))
-			go w.refreshCatalog(context.Background())
+			go w.refreshAfterWake()
 			return
 		}
 		time.Sleep(w.cfg.ProbeInterval)
@@ -112,6 +125,21 @@ func (w *Waker) wakeLoop() {
 
 	werr = fmt.Errorf("workstation %s did not answer within %s", w.cfg.TargetAddr(), w.cfg.WakeTimeout)
 	log.Printf("wake: %v", werr)
+}
+
+// refreshAfterWake re-reads the catalog once the workstation is up. With a
+// LiteLLM upstream it waits for that port first: after a full boot it opens
+// later than Ollama, and /v1/models would otherwise stay stale until the next
+// WAKER_CATALOG_REFRESH.
+func (w *Waker) refreshAfterWake() {
+	if w.cfg.V1Split() {
+		ctx, cancel := context.WithTimeout(context.Background(), w.cfg.WakeTimeout)
+		if err := w.waitForPort(ctx, w.cfg.V1Addr()); err != nil {
+			log.Printf("catalog: %v", err)
+		}
+		cancel()
+	}
+	w.refreshCatalog(context.Background())
 }
 
 // sendWake sends the magic packets, through the relay when one is configured.
