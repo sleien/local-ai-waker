@@ -189,3 +189,25 @@ def test_without_public_url_nothing_is_stored(server, tmp_path, monkeypatch):
         result = call(client, "generate_image", {"prompt": "a fox"})
     assert "files/" not in result["content"][0]["text"]
     assert list(tmp_path.iterdir()) == []
+
+
+def test_edit_reads_its_own_links_from_disk(server, monkeypatch, tmp_path):
+    # Inside Docker the server's public route is often unreachable (Traefik
+    # refuses containers), so its own links must never go over the network.
+    monkeypatch.setattr(server, "PUBLIC_URL", "https://pictures.example")
+    monkeypatch.setattr(server, "FILES_DIR", tmp_path)
+    upstream = Upstream()
+    server._transport = httpx.MockTransport(upstream)
+    with TestClient(server.app()) as client:
+        made = call(client, "generate_image", {"prompt": "a fox"}, headers={"Authorization": "Bearer k"})
+        (url,) = re.findall(r"\((https://pictures\.example/files/[^)]+)\)", made["content"][0]["text"])
+        result = call(client, "edit_image", {"prompt": "add a hat", "image_urls": [url]},
+                      headers={"Authorization": "Bearer k"})
+        assert not result.get("isError"), result
+        assert not any(r.url.host == "pictures.example" for r in upstream.requests)
+        assert PNG in upstream.requests[-1].content
+
+        gone = call(client, "edit_image",
+                    {"prompt": "x", "image_urls": ["https://pictures.example/files/" + "y" * 22 + ".png"]},
+                    headers={"Authorization": "Bearer k"})
+        assert gone.get("isError") and "gone" in gone["content"][0]["text"]

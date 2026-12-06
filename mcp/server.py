@@ -40,7 +40,7 @@ from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
-__version__ = "0.1.0"
+__version__ = "0.2.1"
 
 BASE = os.environ.get("IMAGE_API_BASE", "http://ai-waker:8080/v1").rstrip("/")
 FALLBACK_KEY = os.environ.get("IMAGE_API_KEY", "").strip()
@@ -129,7 +129,16 @@ def _result(pngs: list[bytes], what: str, started: float) -> list:
 
 async def _fetch(client: httpx.AsyncClient, url: str) -> tuple[bytes, str]:
     """An input picture from an http(s) URL or a data: URL."""
-    if url.startswith("data:"):
+    own = f"{PUBLIC_URL}/files/" if PUBLIC_URL else None
+    if own and url.startswith(own):
+        # A picture this server made. Read it from disk: its public route is
+        # usually not reachable from inside the server's own network.
+        name = url[len(own):].split("?")[0]
+        path = FILES_DIR / name
+        if not FILE_NAME.match(name) or not path.is_file():
+            raise ToolError(f"picture {name[:40]} is gone (kept {FILES_TTL / 3600:.0f} h)")
+        blob, mime = path.read_bytes(), "image/png"
+    elif url.startswith("data:"):
         header, _, payload = url.partition(",")
         mime = header[5:].split(";")[0] or "image/png"
         blob = base64.b64decode(payload) if ";base64" in header else payload.encode()
