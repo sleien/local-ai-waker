@@ -1,0 +1,5 @@
+# The same versions as LiteLLM v1.110.2's image, so both ends speak one MCP SDK.
+mcp==2.3.0
+httpx==0.28.1
+uvicorn==0.51.0
+starlette==1.3.1
