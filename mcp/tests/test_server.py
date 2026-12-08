@@ -66,7 +66,7 @@ def call(client, tool, args, headers=None):
 def test_lists_both_tools_without_ctx_argument(server):
     with TestClient(server.app()) as client:
         tools = {t["name"]: t for t in rpc(client, "tools/list")["result"]["tools"]}
-    assert set(tools) == {"generate_image", "edit_image"}
+    assert set(tools) == {"generate_image", "edit_image", "generate_video"}
     props = tools["generate_image"]["inputSchema"]["properties"]
     assert "ctx" not in props
     assert props["model"]["enum"] == ["z-image-turbo", "ming-image", "hidream-o1"]
@@ -211,3 +211,93 @@ def test_edit_reads_its_own_links_from_disk(server, monkeypatch, tmp_path):
                     {"prompt": "x", "image_urls": ["https://pictures.example/files/" + "y" * 22 + ".png"]},
                     headers={"Authorization": "Bearer k"})
         assert gone.get("isError") and "gone" in gone["content"][0]["text"]
+
+
+MP4 = b"\x00\x00\x00\x18ftypmp42fake-video"
+
+
+class VideoUpstream:
+    """Answers like LiteLLM's OpenAI video API: queued, in_progress, completed, then the mp4."""
+
+    def __init__(self, final="completed"):
+        self.final = final
+        self.requests: list[httpx.Request] = []
+        self.polls = 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        if request.url.host == "pictures.example":
+            return httpx.Response(200, content=PNG, headers={"content-type": "image/png"})
+        if request.method == "POST" and path.endswith("/videos"):
+            return httpx.Response(200, json={"id": "video_abc", "object": "video", "status": "queued"})
+        if path.endswith("/videos/video_abc/content"):
+            return httpx.Response(200, content=MP4, headers={"content-type": "video/mp4"})
+        if path.endswith("/videos/video_abc"):
+            self.polls += 1
+            status = "in_progress" if self.polls < 2 else self.final
+            body = {"id": "video_abc", "object": "video", "status": status, "seconds": "5.17", "size": "864x480"}
+            if status == "failed":
+                body["error"] = {"message": "out of memory"}
+            return httpx.Response(200, json=body)
+        return httpx.Response(404)
+
+
+@pytest.fixture
+def video_server(server, monkeypatch, tmp_path):
+    monkeypatch.setattr(server, "PUBLIC_URL", "https://pictures.example")
+    monkeypatch.setattr(server, "FILES_DIR", tmp_path)
+    monkeypatch.setattr(server, "VIDEO_POLL", 0)
+    return server
+
+
+def test_video_polls_until_done_and_links_the_mp4(video_server, tmp_path):
+    upstream = VideoUpstream()
+    video_server._transport = httpx.MockTransport(upstream)
+    with TestClient(video_server.app()) as client:
+        result = call(client, "generate_video", {"prompt": "a fox in snow", "seconds": 99},
+                      headers={"Authorization": "Bearer caller-key"})
+        assert not result.get("isError"), result
+        text = result["content"][0]["text"]
+        link = re.search(r"https://pictures\.example/files/(\S+\.mp4)", text)
+        assert link, text
+        served = client.get(f"/files/{link.group(1)}")
+    assert served.status_code == 200
+    assert served.content == MP4
+    assert served.headers["content-type"] == "video/mp4"
+    create = upstream.requests[0]
+    assert create.url.path == "/v1/videos"
+    assert create.headers["Authorization"] == "Bearer caller-key"
+    assert create.headers["content-type"].startswith("multipart/form-data")
+    assert b'name="model"\r\n\r\nminimax-h3' in create.content
+    assert b'name="seconds"\r\n\r\n15' in create.content  # clamped to 2-15
+    assert all(r.headers["Authorization"] == "Bearer caller-key" for r in upstream.requests)
+    assert upstream.polls == 2
+
+
+def test_video_first_frame_is_sent_as_input_reference(video_server):
+    upstream = VideoUpstream()
+    video_server._transport = httpx.MockTransport(upstream)
+    with TestClient(video_server.app()) as client:
+        result = call(client, "generate_video", {"prompt": "it starts to rain",
+                                                 "image_url": "https://pictures.example/cat.png"})
+    assert not result.get("isError"), result
+    create = next(r for r in upstream.requests if r.method == "POST")
+    assert b'name="input_reference"; filename="first_frame"' in create.content
+    assert PNG in create.content
+
+
+def test_failed_video_is_a_tool_error(video_server):
+    video_server._transport = httpx.MockTransport(VideoUpstream(final="failed"))
+    with TestClient(video_server.app()) as client:
+        result = call(client, "generate_video", {"prompt": "x"})
+    assert result["isError"]
+    assert "out of memory" in result["content"][0]["text"]
+
+
+def test_video_needs_public_url(server):
+    server._transport = httpx.MockTransport(VideoUpstream())
+    with TestClient(server.app()) as client:
+        result = call(client, "generate_video", {"prompt": "x"})
+    assert result["isError"]
+    assert "PUBLIC_URL" in result["content"][0]["text"]
