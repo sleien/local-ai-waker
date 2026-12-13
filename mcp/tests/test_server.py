@@ -66,11 +66,12 @@ def call(client, tool, args, headers=None):
 def test_lists_both_tools_without_ctx_argument(server):
     with TestClient(server.app()) as client:
         tools = {t["name"]: t for t in rpc(client, "tools/list")["result"]["tools"]}
-    assert set(tools) == {"generate_image", "edit_image", "generate_video"}
+    assert set(tools) == {"generate_image", "edit_image", "place_person", "generate_video"}
     props = tools["generate_image"]["inputSchema"]["properties"]
     assert "ctx" not in props
     assert props["model"]["enum"] == ["z-image-turbo", "ming-image", "hidream-o1"]
     assert tools["edit_image"]["inputSchema"]["required"] == ["prompt", "image_urls"]
+    assert tools["place_person"]["inputSchema"]["required"] == ["photo_url", "setting"]
 
 
 def test_generate_passes_caller_key_and_returns_pngs(server):
@@ -120,6 +121,29 @@ def test_edit_sends_multipart_with_all_inputs(server):
     # The fetched input carries no upstream credentials.
     fetch = next(r for r in upstream.requests if r.url.host == "pictures.example")
     assert "authorization" not in fetch.headers
+
+
+def test_place_person_sends_the_photo_to_the_portrait_model(server):
+    upstream = Upstream()
+    server._transport = httpx.MockTransport(upstream)
+    with TestClient(server.app()) as client:
+        result = call(
+            client,
+            "place_person",
+            {"photo_url": "https://pictures.example/me.jpg", "setting": "surfing in Hawaii, full body",
+             "quality": "best", "seed": 4},
+            headers={"Authorization": "Bearer waker-key"},
+        )
+    assert not result.get("isError"), result
+    assert [c["type"] for c in result["content"]] == ["text", "image"]
+    edit = upstream.requests[-1]
+    assert str(edit.url) == "http://ai-waker.test/v1/images/edits"
+    assert edit.headers["authorization"] == "Bearer waker-key"
+    body = edit.content
+    assert body.count(b'name="image"') == 1
+    for part in (b"portrait", b"surfing in Hawaii, full body", b"832x1216", b"high"):
+        assert part in body
+    assert re.search(rb'name="seed"\r\n\r\n4\r\n', body)
 
 
 def test_upstream_rejection_is_a_tool_error(server):

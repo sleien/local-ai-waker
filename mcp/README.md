@@ -1,11 +1,12 @@
 # local-ai-waker-mcp
 
-MCP-Server mit drei Tools für Bilder und Videos von der Workstation:
+MCP-Server mit vier Tools für Bilder und Videos von der Workstation:
 
 | Tool | Macht | Modelle |
 |---|---|---|
 | `generate_image` | Bild aus Text | `z-image-turbo` (Standard, ~5 s), `ming-image` (Design, Text im Bild, ~20 s), `hidream-o1` (beste Qualität, ~2K, ~50 s) |
 | `edit_image` | 1–3 Bilder nach Anweisung ändern oder kombinieren | `qwen-image-edit` |
+| `place_person` | neues Foto der Person auf einem Foto, in einer anderen Umgebung, Gesicht bleibt (~25 s, `best` ~100 s) | `portrait` |
 | `generate_video` | Video mit Ton, 2–15 s, aus Text oder ab einem Startbild | `minimax-h3` (864×480: ~45 s für 5 s Video; 1344×768: ~5 min) |
 
 Er ruft die OpenAI-Bild-API des Wakers auf (`/v1/images/generations`,
@@ -40,6 +41,17 @@ ID nicht noch einmal ein, also fände eine zweite Instanz ihr Deployment nicht.
 
 MiniMax H3 steht unter der MiniMax H3 Community License: nicht für die EU, das
 Vereinigte Königreich, die USA und Südkorea.
+
+## Person in neuer Umgebung
+
+`place_person` schickt das Foto an das Modell `portrait` der Workstation
+(`/v1/images/edits`, `pipeline/portrait.py` in love_dirk): qwen3-vl auf Ollama
+findet das Gesicht, ein Ausschnitt davon geht als zweite Referenz an
+Qwen-Image-Edit-2511, das ein neues Bild in der beschriebenen Umgebung malt;
+ist das Gesicht darin klein (Ganzkörper), wird es vergrößert gegen den
+Ausschnitt nachgezeichnet und zurückgesetzt. Alles mit kommerziell nutzbaren
+Lizenzen, kein InsightFace/inswapper. Das Foto kommt wie bei `edit_image` als
+http(s)- oder data:-URL.
 
 ## Kein eigenes Geheimnis
 
@@ -96,7 +108,7 @@ mcp_servers:
 ```
 
 Getestet mit LiteLLM v1.110.2 (dieselbe `mcp`-Version 2.3.0 wie hier): die
-Tools heißen dort `images-generate_image` und `images-edit_image`. Ein Modell
+Tools heißen dort `images-generate_image`, `images-edit_image` und `images-place_person`. Ein Modell
 benutzt sie serverseitig über
 
 ```json

@@ -227,6 +227,41 @@ async def edit_image(
     return _result(_pngs(resp), "Edited with qwen-image-edit", started)
 
 
+@mcp.tool(structured_output=False)
+async def place_person(
+    photo_url: str,
+    setting: str,
+    size: str = "832x1216",
+    quality: Literal["fast", "best"] = "fast",
+    n: int = 1,
+    seed: int | None = None,
+    ctx: Context | None = None,
+) -> list:
+    """A new photo of the person in a photo, in another setting, keeping their face.
+
+    Use this when the user wants a picture of themselves (or of someone in a
+    photo they gave) somewhere else: "me on a beach", "me as an astronaut".
+    photo_url is the photo of the person as an http(s) URL or a data: URL; a
+    clear, front-facing face works best. setting says in English where they are,
+    what they do and the shot, e.g. "hiking on a mountain trail at sunset, full
+    body shot" or "at a rooftop bar at night, waist-up". Describe the scene, not
+    the face: the face, hair and age come from the photo, the pose and clothes
+    are new unless the setting names them. size is WIDTHxHEIGHT (default
+    832x1216 portrait, at most about 1.4 MP). quality fast takes about 25 s,
+    best about 100 s and keeps the face a bit closer. n is 1-4 variants.
+    """
+    started = time.monotonic()
+    async with _client() as client:
+        blob, mime = await _fetch(client, photo_url)
+        data = {"model": "portrait", "prompt": setting, "size": size, "n": str(max(1, min(n, 4))),
+                "quality": "high" if quality == "best" else "auto"}
+        if seed is not None:
+            data["seed"] = str(seed)
+        resp = await _post(client, "/images/edits", data=data, files=[("image", ("photo", blob, mime))],
+                           headers=_auth(ctx))
+    return _result(_pngs(resp), "Made with portrait (face kept)", started)
+
+
 def _video(resp: httpx.Response) -> dict:
     if resp.status_code != 200:
         raise ToolError(f"video API answered {resp.status_code}: {resp.text[:400]}")
